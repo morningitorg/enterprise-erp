@@ -18,3 +18,18 @@ customer/supplier/category/unit/area), Profile.
 Stock updates automatically on sale/purchase/return/damage/transfer.
 Totals, VAT/TAX, due and salary net are calculated server-side.
 Fully responsive; tables scroll horizontally on mobile, text never breaks layout.
+
+## SaaS Multi-Tenant (Super Admin)
+- Super Admin `superadmin / super123` (change immediately): creates businesses + their Admin
+  accounts, monthly plan (fee + paid-until, record payment extends), permanent one-time plan,
+  pause/activate, reset admin password, delete business, SaaS income, any-business backup.
+- Each business Admin sees ONLY own data: every table has `business_id`, every query
+  (list/edit/save/delete/print/reports/dashboard/ref-dropdowns/stock) is server-side scoped,
+  and referenced records (customer/product/…) must belong to the same business.
+- Paused/expired monthly business: login refused + existing sessions kicked on next request.
+- Per-business backup: Admin → Backup downloads own SQL/JSON only (password hashes excluded);
+  Super Admin can download any business from the Businesses page.
+- Existing live DB upgrade: upload new files, run `install.php` once (idempotent migration:
+  adds businesses/business_payments + business_id columns, backfills existing data to
+  Business 1 permanent, seeds superadmin + demo paused Business 2/admin2), then delete install.php.
+- Demo: Business 1 admin/admin123 (permanent), Business 2 admin2/admin123 (paused — login refused).

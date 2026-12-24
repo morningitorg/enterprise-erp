@@ -55,16 +55,33 @@ if (!logged_in()) {
                     $st->execute([$u]);
                     $user = $st->fetch();
                     if ($user && password_verify($p, $user['password_hash'])) {
+                        if (($user['role'] ?? '') !== 'super_admin') {
+                            $bst = db()->prepare('SELECT * FROM businesses WHERE id=?');
+                            $bst->execute([(int)($user['business_id'] ?? 0)]);
+                            $biz = $bst->fetch();
+                            if (!$biz || $biz['status'] !== 'active'
+                                || (($biz['plan_type'] ?? 'monthly') === 'monthly'
+                                    && $biz['paid_until'] && $biz['paid_until'] < today_bd())) {
+                                $error = 'আপনার ব্যবসার সাবস্ক্রিপশন বন্ধ/মেয়াদ শেষ। Morning-IT এর সাথে যোগাযোগ করুন: +880 1707-240307 (Subscription paused/expired)';
+                                $user = null;
+                            }
+                        }
+                    }
+                    if ($user && password_verify($p, $user['password_hash'])) {
                         session_regenerate_id(true);
                         $_SESSION['uid'] = (int)$user['id'];
                         $_SESSION['uname'] = $user['name'] ?: $user['username'];
                         $_SESSION['role'] = $user['role'];
+                        $_SESSION['bid'] = isset($user['business_id']) && $user['business_id'] ? (int)$user['business_id'] : 0;
+                        $_SESSION['auth_version'] = (int)($user['auth_version'] ?? 1);
                         unset($_SESSION['captcha_a'], $_SESSION['captcha_b']);
                         redirect('?page=dashboard');
                     }
-                    $st = db()->prepare('INSERT INTO login_attempts (username, ip) VALUES (?,?)');
-                    $st->execute([$u, $_SERVER['REMOTE_ADDR'] ?? '']);
-                    $error = 'Wrong username or password.';
+                    if ($error === '') {
+                        $st = db()->prepare('INSERT INTO login_attempts (username, ip) VALUES (?,?)');
+                        $st->execute([$u, $_SERVER['REMOTE_ADDR'] ?? '']);
+                        $error = 'Wrong username or password.';
+                    }
                 }
             } catch (Throwable $ex) {
                 $error = 'Database is not ready. Run install.php first.';
@@ -91,13 +108,41 @@ if (!logged_in()) {
     exit;
 }
 
+// ---------- Tenant guard (re-checked every request) ----------
+function is_super(): bool { return ($_SESSION['role'] ?? '') === 'super_admin'; }
+function bid(): int { return (int)($_SESSION['bid'] ?? 0); }
+try {
+    $st = db()->prepare('SELECT u.role,u.business_id,u.auth_version,b.status,b.plan_type,b.paid_until,b.name AS biz_name
+        FROM users u LEFT JOIN businesses b ON b.id=u.business_id WHERE u.id=?');
+    $st->execute([$_SESSION['uid']]); $me = $st->fetch();
+    if (!$me || (int)$me['auth_version'] !== (int)($_SESSION['auth_version'] ?? 1)) {
+        session_destroy(); redirect('?page=login');
+    }
+    $_SESSION['role'] = $me['role'];
+    $_SESSION['bid'] = $me['business_id'] ? (int)$me['business_id'] : 0;
+    $_SESSION['biz_name'] = $me['biz_name'] ?? '';
+    if (!is_super() && (!$me['business_id'] || $me['status'] !== 'active'
+        || ($me['plan_type'] === 'monthly' && $me['paid_until'] && $me['paid_until'] < today_bd()))) {
+        session_destroy();
+        $_SESSION['flash'] = 'Subscription paused/expired.';
+        redirect('?page=login');
+    }
+} catch (Throwable $ex) { /* pre-migration DB: installer must run */ }
+if (is_super() && !in_array($page, ['saas','saas_save','saas_action','backup','profile','logout'], true)) {
+    redirect('?page=saas');
+}
+if (!is_super() && in_array($page, ['saas','saas_save','saas_action'], true)) {
+    http_response_code(403); exit('Super Admin only.');
+}
+
 // ---------- Helpers ----------
 function ref_options(string $table): array {
     $allowed = ['customers','suppliers','products','categories','units','areas',
         'departments','designations','employees','account_heads','bank_accounts'];
     if (!in_array($table, $allowed, true)) return [];
     $label = $table === 'bank_accounts' ? 'bank_name' : 'name';
-    $rows = db()->query("SELECT id, $label AS label FROM $table ORDER BY $label")->fetchAll();
+    $st = db()->prepare("SELECT id, $label AS label FROM $table WHERE business_id=? ORDER BY $label");
+    $st->execute([bid()]); $rows = $st->fetchAll();
     $out = [];
     foreach ($rows as $r) $out[(int)$r['id']] = $r['label'];
     return $out;
@@ -113,11 +158,15 @@ function sum_col(string $table, string $col, string $where = '1=1'): float {
     if (!in_array($table, $allowed, true)) return 0;
     $col = preg_replace('/[^a-z_]/', '', $col);
     try {
-        return (float)db()->query("SELECT COALESCE(SUM($col),0) FROM $table WHERE $where")->fetchColumn();
+        $st = db()->prepare("SELECT COALESCE(SUM($col),0) FROM $table WHERE business_id=? AND ($where)");
+        $st->execute([bid()]); return (float)$st->fetchColumn();
     } catch (Throwable $ex) { return 0; }
 }
 function count_rows(string $table, string $where = '1=1'): int {
-    try { return (int)db()->query("SELECT COUNT(*) FROM $table WHERE $where")->fetchColumn(); }
+    $allowed = ['products','customers','suppliers','employees','cheques'];
+    if (!in_array($table, $allowed, true)) return 0;
+    try { $st = db()->prepare("SELECT COUNT(*) FROM $table WHERE business_id=? AND ($where)");
+        $st->execute([bid()]); return (int)$st->fetchColumn(); }
     catch (Throwable $ex) { return 0; }
 }
 
@@ -134,16 +183,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($page === 'save' || $page === 'del
         $sign = erp_stock_sign($m);
         // Reverse old stock effect on edit/delete
         if ($id > 0 && $sign !== 0) {
-            $st = $pdo->prepare("SELECT product_id, qty FROM $table WHERE id=?");
-            $st->execute([$id]); $old = $st->fetch();
+            $st = $pdo->prepare("SELECT product_id, qty FROM $table WHERE id=? AND business_id=?");
+            $st->execute([$id, bid()]); $old = $st->fetch();
+            if (!$old) throw new RuntimeException('Record not found in your business.');
             if ($old && $old['product_id']) {
-                $st = $pdo->prepare('UPDATE products SET stock = stock - ? WHERE id=?');
-                $st->execute([$sign * num($old['qty']), (int)$old['product_id']]);
+                $st = $pdo->prepare('UPDATE products SET stock = stock - ? WHERE id=? AND business_id=?');
+                $st->execute([$sign * num($old['qty']), (int)$old['product_id'], bid()]);
             }
         }
         if ($page === 'delete') {
-            $st = $pdo->prepare("DELETE FROM $table WHERE id=?");
-            $st->execute([$id]);
+            $st = $pdo->prepare("DELETE FROM $table WHERE id=? AND business_id=?");
+            $st->execute([$id, bid()]);
+            if ($st->rowCount() === 0) throw new RuntimeException('Record not found in your business.');
             $pdo->commit();
             $_SESSION['flash'] = $label . ' deleted.';
             redirect('?page=list&m=' . $m);
@@ -159,12 +210,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($page === 'save' || $page === 'del
                 throw new RuntimeException($def[1] . ' is required.');
             }
         }
+        foreach ($fields as $col => $def) {
+            if (str_starts_with($def[0], 'ref:') && !empty($data[$col])) {
+                $rt = substr($def[0], 4);
+                $chk = $pdo->prepare("SELECT id FROM $rt WHERE id=? AND business_id=?");
+                $chk->execute([(int)$data[$col], bid()]);
+                if (!$chk->fetch()) throw new RuntimeException($def[1] . ' does not belong to your business.');
+            }
+        }
         $data = array_merge($data, erp_computed($m, $data));
         if ($id > 0) {
             $set = implode(', ', array_map(fn($c) => "$c=?", array_keys($data)));
-            $st = $pdo->prepare("UPDATE $table SET $set WHERE id=?");
-            $st->execute([...array_values($data), $id]);
+            $st = $pdo->prepare("UPDATE $table SET $set WHERE id=? AND business_id=?");
+            $st->execute([...array_values($data), $id, bid()]);
+            if ($st->rowCount() === 0) {
+                $chk = $pdo->prepare("SELECT id FROM $table WHERE id=? AND business_id=?");
+                $chk->execute([$id, bid()]);
+                if (!$chk->fetch()) throw new RuntimeException('Record not found in your business.');
+            }
         } else {
+            $data['business_id'] = bid();
             $cols = implode(', ', array_keys($data));
             $marks = implode(', ', array_fill(0, count($data), '?'));
             $st = $pdo->prepare("INSERT INTO $table ($cols) VALUES ($marks)");
@@ -172,8 +237,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($page === 'save' || $page === 'del
             $id = (int)$pdo->lastInsertId();
         }
         if ($sign !== 0 && !empty($data['product_id'])) {
-            $st = $pdo->prepare('UPDATE products SET stock = stock + ? WHERE id=?');
-            $st->execute([$sign * num($data['qty'] ?? 0), (int)$data['product_id']]);
+            $st = $pdo->prepare('UPDATE products SET stock = stock + ? WHERE id=? AND business_id=?');
+            $st->execute([$sign * num($data['qty'] ?? 0), (int)$data['product_id'], bid()]);
         }
         $pdo->commit();
         $_SESSION['flash'] = $label . ' saved.';
@@ -195,6 +260,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $page === 'profile') {
         && strlen((string)($_POST['new'] ?? '')) >= 8) {
         $st = db()->prepare('UPDATE users SET password_hash=?, auth_version=auth_version+1 WHERE id=?');
         $st->execute([password_hash((string)$_POST['new'], PASSWORD_DEFAULT), $_SESSION['uid']]);
+        $_SESSION['auth_version'] = (int)($_SESSION['auth_version'] ?? 1) + 1;
         $_SESSION['flash'] = 'Password changed.';
     } else {
         $_SESSION['flash'] = 'Password not changed: check current password (new must be 8+ chars).';
@@ -227,6 +293,7 @@ $nav = [
    'list&m=transfers'=>'Stock Transfer','report&name=transfer_received'=>'Transfer Received',
    'list&m=customers'=>'Customers','list&m=suppliers'=>'Suppliers',
    'list&m=categories'=>'Categories','list&m=units'=>'Units','list&m=areas'=>'Areas'],
+ 'Backup' => ['backup'=>'My Business Backup'],
  'Profile' => ['profile'=>'My Profile','logout'=>'Logout'],
 ];
 function layout_head(string $title, array $cfg, array $nav, $flash): void { ?>
@@ -235,9 +302,10 @@ function layout_head(string $title, array $cfg, array $nav, $flash): void { ?>
 <title><?=e($title)?> — <?=e($cfg['app_name'])?></title>
 <link rel="stylesheet" href="assets/css/style.css"></head><body>
 <header class="topbar"><button class="burger" id="burger" aria-label="Menu">☰</button>
-<strong><?=e($cfg['app_name'])?></strong><span class="muted"><?=e($_SESSION['uname'] ?? '')?></span>
+<strong><?=e($cfg['app_name'])?></strong><span class="muted"><?=e($_SESSION['biz_name'] ?? '')?> · <?=e($_SESSION['uname'] ?? '')?> (<?=e($_SESSION['role'] ?? '')?>)</span>
 <a class="btn small" href="?page=logout">Logout</a></header>
 <div class="shell"><nav class="sidebar" id="sidebar">
+<?php if (($_SESSION['role'] ?? '') === 'super_admin') $nav = ['Super Admin'=>['saas'=>'Businesses'],'Backup'=>['backup'=>'Business Backup'],'Profile'=>['profile'=>'My Profile','logout'=>'Logout']]; ?>
 <?php foreach ($nav as $group => $items): ?>
 <div class="nav-group"><?=e($group)?></div>
 <?php foreach ($items as $q => $label): ?>
@@ -285,7 +353,7 @@ if ($page === 'list') {
     $q = trim((string)($_GET['q'] ?? ''));
     $from = preg_replace('/[^0-9-]/', '', (string)($_GET['from'] ?? ''));
     $to = preg_replace('/[^0-9-]/', '', (string)($_GET['to'] ?? ''));
-    $where = []; $params = [];
+    $where = ['business_id=?']; $params = [bid()];
     if ($q !== '' && $searchCols) {
         $ors = [];
         foreach ($searchCols as $c) { $ors[] = "$c LIKE ?"; $params[] = "%$q%"; }
@@ -345,8 +413,9 @@ if ($page === 'edit') {
     $id = (int)($_GET['id'] ?? 0);
     $row = [];
     if ($id > 0) {
-        $st = db()->prepare("SELECT * FROM $table WHERE id=?");
-        $st->execute([$id]); $row = $st->fetch() ?: [];
+        $st = db()->prepare("SELECT * FROM $table WHERE id=? AND business_id=?");
+        $st->execute([$id, bid()]); $row = $st->fetch() ?: [];
+        if (!$row) { http_response_code(404); exit('Record not found in your business.'); }
     }
     layout_head(($id ? 'Edit ' : 'New ') . $label, $cfg, $nav, $flash);
     ?>
@@ -393,8 +462,8 @@ if ($page === 'print') {
     $id = (int)($_GET['id'] ?? 0);
     if (!isset($modules[$m])) { http_response_code(404); exit('Unknown'); }
     [$label, $group, $table, $fields] = $modules[$m];
-    $st = db()->prepare("SELECT * FROM $table WHERE id=?");
-    $st->execute([$id]); $r = $st->fetch();
+    $st = db()->prepare("SELECT * FROM $table WHERE id=? AND business_id=?");
+    $st->execute([$id, bid()]); $r = $st->fetch();
     if (!$r) { http_response_code(404); exit('Not found'); }
     $party = isset($r['customer_id']) ? ref_label('customers', $r['customer_id'])
         : (isset($r['supplier_id']) ? ref_label('suppliers', $r['supplier_id']) : '-');
@@ -403,7 +472,7 @@ if ($page === 'print') {
     <title><?=e($label)?> Invoice #<?=$id?></title>
     <link rel="stylesheet" href="assets/css/style.css"></head>
     <body class="print-body"><main class="invoice">
-    <h1><?=e($cfg['company'])?></h1>
+    <h1><?=e($_SESSION['biz_name'] ?: $cfg['company'])?></h1>
     <h2><?=e($label)?> Invoice #<?=$id?></h2>
     <p>Date: <?=e($r['date'] ?? '')?> &nbsp; Party: <?=e($party)?></p>
     <div class="table-wrap"><table><tbody>
@@ -462,9 +531,10 @@ if ($page === 'report') {
             ['Suppliers', count_rows('suppliers')], ['Employees', count_rows('employees')],
         ]);
     } elseif ($name === 'stock' || $name === 'reorder' || $name === 'price_list') {
-        $where = $name === 'reorder' ? 'WHERE stock <= reorder_level' : '';
-        $rows = db()->query("SELECT name, code, stock, reorder_level, purchase_price, sale_price
-            FROM products $where ORDER BY name")->fetchAll();
+        $where = $name === 'reorder' ? 'AND stock <= reorder_level' : '';
+        $st = db()->prepare("SELECT name, code, stock, reorder_level, purchase_price, sale_price
+            FROM products WHERE business_id=? $where ORDER BY name");
+        $st->execute([bid()]); $rows = $st->fetchAll();
         $out = [];
         foreach ($rows as $r) $out[] = [$r['name'], $r['code'], $r['stock'], $r['reorder_level'],
             money($r['purchase_price']), money($r['sale_price'])];
@@ -475,10 +545,11 @@ if ($page === 'report') {
         $txn = $isCust ? 'sales' : 'purchases';
         $pay = $isCust ? 'customer_payments' : 'supplier_payments';
         $fk = $isCust ? 'customer_id' : 'supplier_id';
-        $rows = db()->query("SELECT p.name, p.phone, p.opening_due,
-            COALESCE((SELECT SUM(due) FROM $txn t WHERE t.$fk=p.id),0) AS txn_due,
-            COALESCE((SELECT SUM(amount) FROM $pay y WHERE y.$fk=p.id),0) AS paid
-            FROM $partyTable p ORDER BY p.name")->fetchAll();
+        $st = db()->prepare("SELECT p.name, p.phone, p.opening_due,
+            COALESCE((SELECT SUM(due) FROM $txn t WHERE t.$fk=p.id AND t.business_id=p.business_id),0) AS txn_due,
+            COALESCE((SELECT SUM(amount) FROM $pay y WHERE y.$fk=p.id AND y.business_id=p.business_id),0) AS paid
+            FROM $partyTable p WHERE p.business_id=? ORDER BY p.name");
+        $st->execute([bid()]); $rows = $st->fetchAll();
         $out = [];
         foreach ($rows as $r) $out[] = [$r['name'], $r['phone'],
             money(num($r['opening_due']) + num($r['txn_due']) - num($r['paid'])), money($r['paid'])];
@@ -492,23 +563,23 @@ if ($page === 'report') {
             echo '<option value="' . $oid . '"' . ($cid === $oid ? ' selected' : '') . '>' . e($ol) . '</option>';
         echo '</select><button class="btn" type="submit">View</button></form>';
         if ($cid) {
-            $st = db()->prepare('SELECT date, total, paid, due FROM sales WHERE customer_id=? ORDER BY date DESC');
-            $st->execute([$cid]); $rows = [];
+            $st = db()->prepare('SELECT date, total, paid, due FROM sales WHERE customer_id=? AND business_id=? ORDER BY date DESC');
+            $st->execute([$cid, bid()]); $rows = [];
             foreach ($st->fetchAll() as $r) $rows[] = [$r['date'], money($r['total']), money($r['paid']), money($r['due'])];
             $table(['Date','Total','Paid','Due'], $rows);
         }
     } elseif (str_starts_with($name, 'cheque_')) {
         $status = ['cheque_pending'=>'pending','cheque_dishonour'=>'dishonoured','cheque_paid'=>'paid'][$name];
         $st = db()->prepare('SELECT date, party, bank_name, cheque_no, amount, cheque_date, direction
-            FROM cheques WHERE status=? ORDER BY cheque_date');
-        $st->execute([$status]); $rows = [];
+            FROM cheques WHERE status=? AND business_id=? ORDER BY cheque_date');
+        $st->execute([$status, bid()]); $rows = [];
         foreach ($st->fetchAll() as $r) $rows[] = [$r['date'],$r['party'],$r['bank_name'],
             $r['cheque_no'], money($r['amount']), $r['cheque_date'], $r['direction']];
         $table(['Issue Date','Party','Bank','Cheque No','Amount','Cheque Date','Direction'], $rows);
     } elseif ($name === 'emp_active' || $name === 'emp_deactive') {
         $status = $name === 'emp_active' ? 'active' : 'deactive';
-        $st = db()->prepare('SELECT name, phone, join_date, basic_salary FROM employees WHERE status=? ORDER BY name');
-        $st->execute([$status]); $rows = [];
+        $st = db()->prepare('SELECT name, phone, join_date, basic_salary FROM employees WHERE status=? AND business_id=? ORDER BY name');
+        $st->execute([$status, bid()]); $rows = [];
         foreach ($st->fetchAll() as $r) $rows[] = [$r['name'],$r['phone'],$r['join_date'],money($r['basic_salary'])];
         $table(['Name','Phone','Join Date','Basic Salary'], $rows);
     } elseif ($name === 'ledger') {
@@ -524,8 +595,8 @@ if ($page === 'report') {
             $sources = [['Sale','sales',-1],['Sale Return','sale_returns',1],['Purchase','purchases',1],
                         ['Purchase Return','purchase_returns',-1],['Damage','damages',-1],['Transfer','transfers',-1]];
             foreach ($sources as [$lbl, $tbl, $sign]) {
-                $st = db()->prepare("SELECT date, qty FROM $tbl WHERE product_id=? ORDER BY date");
-                $st->execute([$pid]);
+                $st = db()->prepare("SELECT date, qty FROM $tbl WHERE product_id=? AND business_id=? ORDER BY date");
+                $st->execute([$pid, bid()]);
                 foreach ($st->fetchAll() as $r) $rows[] = [$r['date'], $lbl, $sign * num($r['qty'])];
             }
             usort($rows, fn($a, $b) => strcmp((string)$a[0], (string)$b[0]));
@@ -542,8 +613,8 @@ if ($page === 'report') {
         echo '</select><input type="number" name="copies" value="' . $copies . '" min="1" max="100">'
            . '<button class="btn" type="submit">Generate</button></form>';
         if ($pid) {
-            $st = db()->prepare('SELECT name, code, sale_price FROM products WHERE id=?');
-            $st->execute([$pid]); $p = $st->fetch();
+            $st = db()->prepare('SELECT name, code, sale_price FROM products WHERE id=? AND business_id=?');
+            $st->execute([$pid, bid()]); $p = $st->fetch();
             if ($p) {
                 echo '<div class="labels">';
                 for ($i = 0; $i < $copies; $i++) {
@@ -555,14 +626,199 @@ if ($page === 'report') {
             }
         }
     } elseif ($name === 'transfer_received') {
-        $rows = db()->query("SELECT date, product_id, qty, from_branch, to_branch
-            FROM transfers WHERE status='received' ORDER BY date DESC")->fetchAll();
+        $st = db()->prepare("SELECT date, product_id, qty, from_branch, to_branch
+            FROM transfers WHERE status='received' AND business_id=? ORDER BY date DESC");
+        $st->execute([bid()]); $rows = $st->fetchAll();
         $out = [];
         foreach ($rows as $r) $out[] = [$r['date'], ref_label('products', $r['product_id']),
             $r['qty'], $r['from_branch'], $r['to_branch']];
         $table(['Date','Product','Qty','From','To'], $out);
     }
     layout_foot(); exit;
+}
+
+// ---------- SaaS Super Admin + Backup ----------
+function tenant_tables(): array {
+    return ['categories','units','areas','departments','designations','account_heads',
+      'bank_accounts','customers','suppliers','products','employees','sales','purchases',
+      'quotations','sale_returns','purchase_returns','assets','customer_payments',
+      'supplier_payments','expenses','incomes','bank_transactions','cheques',
+      'salary_payments','damages','transfers','sms_log'];
+}
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && $page === 'saas_save') {
+    csrf_check();
+    $pdo = db(); $id = (int)($_POST['id'] ?? 0);
+    $name = trim((string)($_POST['name'] ?? ''));
+    if ($name === '') { $_SESSION['flash']='Business name required.'; redirect('?page=saas'); }
+    $plan = ($_POST['plan_type'] ?? 'monthly') === 'permanent' ? 'permanent' : 'monthly';
+    $status = ($_POST['status'] ?? 'active') === 'paused' ? 'paused' : 'active';
+    $paidUntil = $plan === 'permanent' ? null : (($_POST['paid_until'] ?? '') ?: null);
+    $pdo->beginTransaction();
+    try {
+        if ($id > 0) {
+            $st = $pdo->prepare('UPDATE businesses SET name=?,owner_name=?,phone=?,email=?,address=?,plan_type=?,monthly_fee=?,paid_until=?,status=? WHERE id=?');
+            $st->execute([$name,$_POST['owner_name']??'',$_POST['phone']??'',$_POST['email']??'',$_POST['address']??'',$plan,num($_POST['monthly_fee']??0),$paidUntil,$status,$id]);
+        } else {
+            $st = $pdo->prepare('INSERT INTO businesses (name,owner_name,phone,email,address,plan_type,monthly_fee,paid_until,status) VALUES (?,?,?,?,?,?,?,?,?)');
+            $st->execute([$name,$_POST['owner_name']??'',$_POST['phone']??'',$_POST['email']??'',$_POST['address']??'',$plan,num($_POST['monthly_fee']??0),$paidUntil,$status]);
+            $id = (int)$pdo->lastInsertId();
+            $au = trim((string)($_POST['admin_username'] ?? ''));
+            $ap = (string)($_POST['admin_password'] ?? '');
+            if ($au === '' || strlen($ap) < 8) throw new RuntimeException('Admin username + password (8+ chars) required for new business.');
+            $st = $pdo->prepare("INSERT INTO users (username,password_hash,name,role,business_id) VALUES (?,?,?,'admin',?)");
+            $st->execute([$au, password_hash($ap, PASSWORD_DEFAULT), trim((string)($_POST['admin_name'] ?? $au)), $id]);
+        }
+        $pdo->commit(); $_SESSION['flash'] = 'Business saved.';
+    } catch (Throwable $ex) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        $_SESSION['flash'] = 'Error: ' . $ex->getMessage();
+    }
+    redirect('?page=saas');
+}
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && $page === 'saas_action') {
+    csrf_check();
+    $pdo = db(); $id = (int)($_POST['id'] ?? 0); $act = (string)($_POST['act'] ?? '');
+    try {
+        if ($act === 'pause') $pdo->prepare("UPDATE businesses SET status='paused' WHERE id=?")->execute([$id]);
+        elseif ($act === 'activate') $pdo->prepare("UPDATE businesses SET status='active' WHERE id=?")->execute([$id]);
+        elseif ($act === 'permanent') $pdo->prepare("UPDATE businesses SET plan_type='permanent',paid_until=NULL,status='active' WHERE id=?")->execute([$id]);
+        elseif ($act === 'payment') {
+            $months = max(1, (int)($_POST['months'] ?? 1));
+            $st = $pdo->prepare('SELECT * FROM businesses WHERE id=?'); $st->execute([$id]); $b = $st->fetch();
+            if (!$b) throw new RuntimeException('Business not found.');
+            $base = ($b['paid_until'] && $b['paid_until'] >= today_bd()) ? $b['paid_until'] : today_bd();
+            $until = date('Y-m-d', strtotime($base . " +$months month"));
+            $pdo->prepare('INSERT INTO business_payments (business_id,amount,method,paid_on,note) VALUES (?,?,?,?,?)')
+                ->execute([$id, num($_POST['amount'] ?? 0), $_POST['method'] ?? '', today_bd(), $_POST['note'] ?? '']);
+            $pdo->prepare("UPDATE businesses SET plan_type='monthly',paid_until=?,status='active' WHERE id=?")->execute([$until,$id]);
+        } elseif ($act === 'reset_admin') {
+            $pw = (string)($_POST['admin_password'] ?? '');
+            if (strlen($pw) < 8) throw new RuntimeException('Password 8+ chars required.');
+            $pdo->prepare("UPDATE users SET password_hash=?,auth_version=auth_version+1 WHERE business_id=? AND role='admin'")
+                ->execute([password_hash($pw, PASSWORD_DEFAULT), $id]);
+        } elseif ($act === 'delete') {
+            $pdo->beginTransaction();
+            foreach (tenant_tables() as $t) $pdo->prepare("DELETE FROM $t WHERE business_id=?")->execute([$id]);
+            $pdo->prepare('DELETE FROM business_payments WHERE business_id=?')->execute([$id]);
+            $pdo->prepare('DELETE FROM users WHERE business_id=?')->execute([$id]);
+            $pdo->prepare('DELETE FROM businesses WHERE id=?')->execute([$id]);
+            $pdo->commit();
+        }
+        $_SESSION['flash'] = 'Done.';
+    } catch (Throwable $ex) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        $_SESSION['flash'] = 'Error: ' . $ex->getMessage();
+    }
+    redirect('?page=saas');
+}
+if ($page === 'saas') {
+    $editId = (int)($_GET['id'] ?? 0); $edit = [];
+    if ($editId) { $st=db()->prepare('SELECT * FROM businesses WHERE id=?'); $st->execute([$editId]); $edit=$st->fetch()?:[]; }
+    $rows = db()->query("SELECT b.*, (SELECT GROUP_CONCAT(username) FROM users u WHERE u.business_id=b.id) AS admins,
+        COALESCE((SELECT SUM(amount) FROM business_payments p WHERE p.business_id=b.id),0) AS paid_total
+        FROM businesses b ORDER BY b.id")->fetchAll();
+    $income = (float)db()->query('SELECT COALESCE(SUM(amount),0) FROM business_payments')->fetchColumn();
+    layout_head('Super Admin — Businesses', $cfg, $nav, $flash);
+    echo '<section class="tiles"><article class="tile"><span>Businesses</span><strong>'.count($rows).'</strong></article>'
+       . '<article class="tile"><span>SaaS Income</span><strong>'.money($income).'</strong></article></section>';
+    ?>
+    <h2><?= $editId ? 'Edit' : 'Create' ?> Business + Admin</h2>
+    <form class="form" method="post" action="?page=saas_save">
+      <input type="hidden" name="csrf" value="<?=e(csrf_token())?>"><input type="hidden" name="id" value="<?=$editId?>">
+      <label>Business Name *<input name="name" required value="<?=e($edit['name']??'')?>"></label>
+      <label>Owner<input name="owner_name" value="<?=e($edit['owner_name']??'')?>"></label>
+      <label>Phone<input name="phone" value="<?=e($edit['phone']??'')?>"></label>
+      <label>Email<input name="email" value="<?=e($edit['email']??'')?>"></label>
+      <label>Address<textarea name="address" rows="2"><?=e($edit['address']??'')?></textarea></label>
+      <label>Plan<select name="plan_type"><option value="monthly">Monthly</option>
+        <option value="permanent" <?=($edit['plan_type']??'')==='permanent'?'selected':''?>>Permanent (one-time)</option></select></label>
+      <label>Monthly Fee<input type="number" step="any" min="0" name="monthly_fee" value="<?=e($edit['monthly_fee']??0)?>"></label>
+      <label>Paid Until<input type="date" name="paid_until" value="<?=e($edit['paid_until']??'')?>"></label>
+      <label>Status<select name="status"><option value="active">Active</option>
+        <option value="paused" <?=($edit['status']??'')==='paused'?'selected':''?>>Paused</option></select></label>
+      <?php if (!$editId): ?>
+      <label>Admin Username *<input name="admin_username" required></label>
+      <label>Admin Name<input name="admin_name"></label>
+      <label>Admin Password (8+) *<input type="password" name="admin_password" required minlength="8"></label>
+      <?php endif; ?>
+      <div class="form-actions"><button class="btn primary" type="submit">Save Business</button>
+      <a class="btn" href="?page=saas">Reset</a></div>
+    </form>
+    <h2>All Businesses</h2><div class="table-wrap"><table><thead><tr>
+    <th>ID</th><th>Business</th><th>Admin</th><th>Plan</th><th>Fee</th><th>Paid Until</th><th>Status</th><th>Paid Total</th><th>Action</th>
+    </tr></thead><tbody>
+    <?php foreach ($rows as $r): ?><tr><td><?=(int)$r['id']?></td><td><?=e($r['name'])?></td>
+    <td><?=e($r['admins']??'')?></td><td><?=e($r['plan_type'])?></td><td><?=money($r['monthly_fee'])?></td>
+    <td><?=e($r['paid_until']??'—')?></td><td><?=e($r['status'])?></td><td><?=money($r['paid_total'])?></td>
+    <td class="actions"><a href="?page=saas&id=<?=(int)$r['id']?>">Edit</a>
+    <form method="post" action="?page=backup" class="inline"><input type="hidden" name="csrf" value="<?=e(csrf_token())?>">
+    <input type="hidden" name="business_id" value="<?=(int)$r['id']?>"><input type="hidden" name="format" value="sql">
+    <button class="link" type="submit">Backup SQL</button></form>
+    <?php foreach (['pause'=>'Pause','activate'=>'Activate','permanent'=>'Permanent'] as $a=>$l): ?>
+    <form method="post" action="?page=saas_action" class="inline"><input type="hidden" name="csrf" value="<?=e(csrf_token())?>">
+    <input type="hidden" name="id" value="<?=(int)$r['id']?>"><input type="hidden" name="act" value="<?=$a?>">
+    <button class="link" type="submit"><?=$l?></button></form><?php endforeach; ?>
+    <form method="post" action="?page=saas_action" class="inline" data-confirm="Delete business and ALL its data?">
+    <input type="hidden" name="csrf" value="<?=e(csrf_token())?>"><input type="hidden" name="id" value="<?=(int)$r['id']?>">
+    <input type="hidden" name="act" value="delete"><button class="link danger" type="submit">Delete</button></form>
+    <details><summary>Record Payment / Reset Admin</summary>
+    <form method="post" action="?page=saas_action"><input type="hidden" name="csrf" value="<?=e(csrf_token())?>">
+    <input type="hidden" name="id" value="<?=(int)$r['id']?>"><input type="hidden" name="act" value="payment">
+    <label>Amount<input type="number" step="any" name="amount" value="<?=e($r['monthly_fee'])?>"></label>
+    <label>Months<input type="number" name="months" value="1" min="1"></label>
+    <label>Method<input name="method" placeholder="bKash / bank / cash"></label>
+    <button class="btn" type="submit">Record Payment</button></form>
+    <form method="post" action="?page=saas_action"><input type="hidden" name="csrf" value="<?=e(csrf_token())?>">
+    <input type="hidden" name="id" value="<?=(int)$r['id']?>"><input type="hidden" name="act" value="reset_admin">
+    <label>New Admin Password<input type="password" name="admin_password" minlength="8" required></label>
+    <button class="btn" type="submit">Reset Admin Password</button></form></details>
+    </td></tr><?php endforeach; ?>
+    </tbody></table></div>
+    <?php layout_foot(); exit;
+}
+if ($page === 'backup') {
+    if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+        csrf_check();
+        $target = is_super() ? (int)($_POST['business_id'] ?? 0) : bid();
+        if ($target <= 0) { http_response_code(403); exit('No business.'); }
+        $format = ($_POST['format'] ?? 'sql') === 'json' ? 'json' : 'sql';
+        $st = db()->prepare('SELECT * FROM businesses WHERE id=?'); $st->execute([$target]); $biz = $st->fetch();
+        if (!$biz) { http_response_code(404); exit('Business not found.'); }
+        $data = ['business'=>$biz,'exported_at'=>date('c'),'tables'=>[]];
+        foreach (tenant_tables() as $t) {
+            $st = db()->prepare("SELECT * FROM $t WHERE business_id=? ORDER BY id");
+            $st->execute([$target]); $data['tables'][$t] = $st->fetchAll();
+        }
+        $st = db()->prepare('SELECT id,username,name,role,business_id,created_at FROM users WHERE business_id=?');
+        $st->execute([$target]); $data['users'] = $st->fetchAll(); // password hashes never exported
+        $slug = preg_replace('/[^a-z0-9]+/i','-', $biz['name']) . '-' . $target . '-' . date('Ymd-His');
+        if ($format === 'json') {
+            header('Content-Type: application/json'); header('Content-Disposition: attachment; filename="erp-backup-'.$slug.'.json"');
+            echo json_encode($data, JSON_UNESCAPED_UNICODE|JSON_PRETTY_PRINT); exit;
+        }
+        header('Content-Type: application/sql'); header('Content-Disposition: attachment; filename="erp-backup-'.$slug.'.sql"');
+        echo "-- Enterprise ERP backup: {$biz['name']} (business_id=$target) " . date('c') . "\nSET NAMES utf8mb4;\n";
+        $pdo = db();
+        foreach ($data['tables'] as $t => $rows) {
+            foreach ($rows as $r) {
+                $cols = implode(',', array_keys($r));
+                $vals = implode(',', array_map(fn($v)=>$v===null?'NULL':$pdo->quote((string)$v), array_values($r)));
+                echo "INSERT INTO $t ($cols) VALUES ($vals);\n";
+            }
+        }
+        exit;
+    }
+    layout_head('My Business Backup', $cfg, $nav, $flash);
+    ?>
+    <p>শুধু আপনার নিজের business এর data backup হবে, অন্য company এর কোনো তথ্য আসবে না।</p>
+    <?php if (is_super()): ?><p>Super Admin: Businesses page থেকে যেকোনো business এর backup নিন।</p><?php endif; ?>
+    <form class="form" method="post" action="?page=backup">
+      <input type="hidden" name="csrf" value="<?=e(csrf_token())?>">
+      <?php if (is_super()): ?><label>Business ID<input type="number" name="business_id" required></label><?php endif; ?>
+      <label>Format<select name="format"><option value="sql">SQL</option><option value="json">JSON</option></select></label>
+      <button class="btn primary" type="submit">Download Backup</button>
+    </form>
+    <?php layout_foot(); exit;
 }
 
 // ---------- Profile ----------
